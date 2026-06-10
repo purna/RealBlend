@@ -2,37 +2,113 @@
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.Universal;
 
-public class DustyroomRenderPass : ScriptableRenderPass {
+#if UNITY_6000_0_OR_NEWER
+using System;
+using UnityEngine.Rendering.RenderGraphModule;
+using UnityEngine.Rendering.RenderGraphModule.Util;
+using RenderGraphUtils = UnityEngine.Rendering.RenderGraphModule.Util.RenderGraphUtils;
+#endif
+
+public class ScreenRenderPass : ScriptableRenderPass
+{
     private Material _passMaterial;
     private bool _requiresColor;
     private bool _isBeforeTransparents;
     private PassData _passData;
     private ProfilingSampler _profilingSampler;
     private RTHandle _copiedColor;
-    private static readonly int BlitTextureShaderID = Shader.PropertyToID("_EffectTexture");
 
-    public void Setup(Material mat, bool requiresColor, bool isBeforeTransparents, string featureName,
-        in RenderingData renderingData) {
+    private const string TexName = "_BlitTexture";
+    private static readonly int BlitTextureShaderID = Shader.PropertyToID(TexName);
+
+    public void Setup(
+        Material mat,
+        bool requiresColor,
+        bool isBeforeTransparents,
+        string featureName,
+        in RenderingData renderingData)
+    {
         _passMaterial = mat;
         _requiresColor = requiresColor;
         _isBeforeTransparents = isBeforeTransparents;
+
         _profilingSampler ??= new ProfilingSampler(featureName);
 
         var colorCopyDescriptor = renderingData.cameraData.cameraTargetDescriptor;
-        colorCopyDescriptor.depthBufferBits = (int)DepthBits.None;
-#if UNITY_2022_3_OR_NEWER
-        RenderingUtils.ReAllocateIfNeeded(ref _copiedColor, colorCopyDescriptor, name: "_FullscreenPassColorCopy");
+        colorCopyDescriptor.depthBufferBits = 0;
+
+#if UNITY_6000_0_OR_NEWER
+        RenderingUtils.ReAllocateHandleIfNeeded(
+            ref _copiedColor,
+            colorCopyDescriptor,
+            FilterMode.Point,
+            TextureWrapMode.Clamp,
+            name: "_FullscreenPassColorCopy");
+#elif UNITY_2022_3_OR_NEWER
+        RenderingUtils.ReAllocateIfNeeded(
+            ref _copiedColor,
+            colorCopyDescriptor,
+            name: "_FullscreenPassColorCopy");
 #endif
 
         _passData ??= new PassData();
     }
 
-    public void Dispose() {
+    public void Dispose()
+    {
         _copiedColor?.Release();
     }
 
+#if UNITY_6000_0_OR_NEWER
+    public override void RecordRenderGraph(
+        RenderGraph renderGraph,
+        ContextContainer frameData)
+    {
+        UniversalResourceData resourceData =
+            frameData.Get<UniversalResourceData>();
 
-    public override void Execute(ScriptableRenderContext context, ref RenderingData renderingData) {
+        UniversalCameraData cameraData =
+            frameData.Get<UniversalCameraData>();
+
+        if (resourceData.isActiveTargetBackBuffer)
+            return;
+
+        RenderTextureDescriptor texDescriptor =
+            cameraData.cameraTargetDescriptor;
+
+        texDescriptor.depthBufferBits = 0;
+
+        TextureHandle srcCamColor =
+            resourceData.activeColorTexture;
+
+        TextureHandle dst =
+            UniversalRenderer.CreateRenderGraphTexture(
+                renderGraph,
+                texDescriptor,
+                TexName,
+                false);
+
+        if (!srcCamColor.IsValid() || !dst.IsValid())
+            return;
+
+        RenderGraphUtils.BlitMaterialParameters blit =
+            new(srcCamColor, dst, _passMaterial, shaderPass: 0);
+
+        renderGraph.AddBlitPass(
+            blit,
+            $"{_profilingSampler.name} (Effect Pass)");
+
+        renderGraph.AddCopyPass(dst, srcCamColor);
+    }
+
+    [Obsolete(
+        "This rendering path is for compatibility mode only (when Render Graph is disabled).",
+        false)]
+#endif
+    public override void Execute(
+        ScriptableRenderContext context,
+        ref RenderingData renderingData)
+    {
         _passData.effectMaterial = _passMaterial;
         _passData.requiresColor = _requiresColor;
         _passData.isBeforeTransparents = _isBeforeTransparents;
@@ -42,59 +118,83 @@ public class DustyroomRenderPass : ScriptableRenderPass {
         ExecutePass(_passData, ref renderingData, ref context);
     }
 
-    private static void ExecutePass(PassData passData, ref RenderingData renderingData,
-        ref ScriptableRenderContext context) {
+#if UNITY_6000_0_OR_NEWER
+    [Obsolete(
+        "This rendering path is for compatibility mode only (when Render Graph is disabled).",
+        false)]
+#endif
+    private static void ExecutePass(
+        PassData passData,
+        ref RenderingData renderingData,
+        ref ScriptableRenderContext context)
+    {
         var passMaterial = passData.effectMaterial;
         var requiresColor = passData.requiresColor;
         var copiedColor = passData.copiedColor;
         var profilingSampler = passData.profilingSampler;
 
-        if (passMaterial == null) {
+        if (passMaterial == null)
             return;
-        }
 
-        if (renderingData.cameraData.isPreviewCamera) {
+        if (renderingData.cameraData.isPreviewCamera)
             return;
-        }
 
-#if UNITY_2022_3_OR_NEWER
-        CommandBuffer cmd = renderingData.commandBuffer;
-#else
-        CommandBuffer cmd = CommandBufferPool.Get();
-#endif
+        CommandBuffer cmd =
+            CommandBufferPool.Get("ScreenRenderPass");
+
         var cameraData = renderingData.cameraData;
 
-        using (new ProfilingScope(cmd, profilingSampler)) {
-            if (requiresColor) {
+        using (new ProfilingScope(cmd, profilingSampler))
+        {
+            if (requiresColor)
+            {
 #if UNITY_2022_3_OR_NEWER
-                var source = passData.isBeforeTransparents
-                    ? cameraData.renderer.GetCameraColorBackBuffer(cmd)
-                    : cameraData.renderer.cameraColorTargetHandle;
-                Blitter.BlitCameraTexture(cmd, source, copiedColor);
+                RTHandle source =
+                    cameraData.renderer.cameraColorTargetHandle;
+
+                Blitter.BlitCameraTexture(
+                    cmd,
+                    source,
+                    copiedColor);
 #else
-                var source = cameraData.renderer.cameraColorTarget;
+                var source =
+                    cameraData.renderer.cameraColorTarget;
+
                 cmd.Blit(source, copiedColor);
 #endif
 
-                passMaterial.SetTexture(BlitTextureShaderID, copiedColor);
+                passMaterial.SetTexture(
+                    BlitTextureShaderID,
+                    copiedColor);
             }
 
 #if UNITY_2022_3_OR_NEWER
-            CoreUtils.SetRenderTarget(cmd, cameraData.renderer.GetCameraColorBackBuffer(cmd));
+            CoreUtils.SetRenderTarget(
+                cmd,
+                cameraData.renderer.cameraColorTargetHandle);
 #else
-            CoreUtils.SetRenderTarget(cmd, cameraData.renderer.cameraColorTarget);
+            CoreUtils.SetRenderTarget(
+                cmd,
+                cameraData.renderer.cameraColorTarget);
 #endif
-            CoreUtils.DrawFullScreen(cmd, passMaterial);
+
+            CoreUtils.DrawFullScreen(
+                cmd,
+                passMaterial);
+
             context.ExecuteCommandBuffer(cmd);
             cmd.Clear();
         }
+
+        CommandBufferPool.Release(cmd);
     }
 
-    private class PassData {
+    private class PassData
+    {
         internal Material effectMaterial;
         internal bool requiresColor;
         internal bool isBeforeTransparents;
-        public ProfilingSampler profilingSampler;
-        public RTHandle copiedColor;
+        internal ProfilingSampler profilingSampler;
+        internal RTHandle copiedColor;
     }
 }
